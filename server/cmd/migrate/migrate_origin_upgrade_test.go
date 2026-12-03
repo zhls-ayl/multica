@@ -1936,7 +1936,8 @@ func upgradeFromRecordedShareCRMKeys(t *testing.T, spec recordedShareCRMUpgrade)
 	assertTranscriptPurgeColumns(t, ctx, pool)
 	assertValidatedChannelOrigins(t, ctx, pool)
 	assertRelation(t, ctx, pool, "workspace_object_purge")
-	assertIndexValid(t, ctx, pool, "workspace_object_purge_pkey_idx")
+	// 767 renames the concurrent index to the constraint name.
+	assertIndexValid(t, ctx, pool, "workspace_object_purge_pkey")
 	present := append([]string{}, spec.recorded...)
 	present = append(present,
 		"732_comment_idempotency_receipt",
