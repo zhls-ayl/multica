@@ -1,0 +1,1 @@
+ALTER TABLE workspace_object_purge DROP CONSTRAINT IF EXISTS workspace_object_purge_pkey;

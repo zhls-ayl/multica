@@ -1,0 +1,1 @@
+ALTER TABLE workspace_object_purge ADD CONSTRAINT workspace_object_purge_pkey PRIMARY KEY USING INDEX workspace_object_purge_pkey_idx;
