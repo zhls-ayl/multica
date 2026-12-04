@@ -2,9 +2,10 @@
 -- "workspaces/<workspace_id>/") still need to be purged. Written in the
 -- workspace delete transaction and settled by the purge worker, so a crash or
 -- a failed object-storage call after the commit is retried instead of leaving
--- the objects behind.
+-- the objects behind. The primary key is attached in 767 after 766 builds
+-- workspace_object_purge_pkey_idx concurrently.
 CREATE TABLE workspace_object_purge (
-    workspace_id UUID PRIMARY KEY,
+    workspace_id UUID NOT NULL,
     passes_done SMALLINT NOT NULL DEFAULT 0,
     lease_token UUID,
     lease_expires_at TIMESTAMPTZ,

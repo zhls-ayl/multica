@@ -71,7 +71,9 @@ var historicalShareCRMOriginVersions = []string{
 // 757_verification_code_hash_and_lockout, one that recorded
 // 762_issue_origin_sharecrm_chat still runs 762_issue_blocker_stage_covers_manual,
 // and one that recorded 763_issue_origin_sharecrm_chat still runs
-// 763_workspace_object_purge: the ledger key is the whole filename.
+// 763_workspace_object_purge. 766 builds that table's unique index
+// concurrently and 767 attaches it as the primary key. The ledger key is
+// the whole filename.
 var migrationsAfter742 = []string{
 	"743_issue_blocker",
 	"744_issue_blocker_unique",
@@ -96,6 +98,8 @@ var migrationsAfter742 = []string{
 	"763_workspace_object_purge",
 	"764_issue_origin_sharecrm_chat",
 	"765_issue_origin_sharecrm_chat_validate",
+	"766_workspace_object_purge_pkey_index",
+	"767_workspace_object_purge_pkey",
 }
 
 // migrationsAfter753 are the files after the 754/755 ShareCRM tip: upstream
@@ -115,6 +119,8 @@ var migrationsAfter753 = []string{
 	"763_workspace_object_purge",
 	"764_issue_origin_sharecrm_chat",
 	"765_issue_origin_sharecrm_chat_validate",
+	"766_workspace_object_purge_pkey_index",
+	"767_workspace_object_purge_pkey",
 }
 
 // migrationsAfter755 are the files after the ShareCRM tip recorded as 756/757.
@@ -132,6 +138,8 @@ var migrationsAfter755 = []string{
 	"763_workspace_object_purge",
 	"764_issue_origin_sharecrm_chat",
 	"765_issue_origin_sharecrm_chat_validate",
+	"766_workspace_object_purge_pkey_index",
+	"767_workspace_object_purge_pkey",
 }
 
 // migrationsAfter756 are the files after the previous ShareCRM tip (upstream
@@ -149,6 +157,8 @@ var migrationsAfter756 = []string{
 	"763_workspace_object_purge",
 	"764_issue_origin_sharecrm_chat",
 	"765_issue_origin_sharecrm_chat_validate",
+	"766_workspace_object_purge_pkey_index",
+	"767_workspace_object_purge_pkey",
 }
 
 // migrationsAfter761 are the files after the PR #59 ShareCRM tip: upstream
@@ -160,6 +170,8 @@ var migrationsAfter761 = []string{
 	"763_workspace_object_purge",
 	"764_issue_origin_sharecrm_chat",
 	"765_issue_origin_sharecrm_chat_validate",
+	"766_workspace_object_purge_pkey_index",
+	"767_workspace_object_purge_pkey",
 }
 
 // migrationsAfter762 are the files after the previous ShareCRM tip (PR #60):
@@ -169,6 +181,8 @@ var migrationsAfter762 = []string{
 	"763_workspace_object_purge",
 	"764_issue_origin_sharecrm_chat",
 	"765_issue_origin_sharecrm_chat_validate",
+	"766_workspace_object_purge_pkey_index",
+	"767_workspace_object_purge_pkey",
 }
 
 func TestIssueOriginUpgradeLedgerPaths(t *testing.T) {
@@ -1922,6 +1936,8 @@ func upgradeFromRecordedShareCRMKeys(t *testing.T, spec recordedShareCRMUpgrade)
 	assertTranscriptPurgeColumns(t, ctx, pool)
 	assertValidatedChannelOrigins(t, ctx, pool)
 	assertRelation(t, ctx, pool, "workspace_object_purge")
+	// 767 renames the concurrent index to the constraint name.
+	assertIndexValid(t, ctx, pool, "workspace_object_purge_pkey")
 	present := append([]string{}, spec.recorded...)
 	present = append(present,
 		"732_comment_idempotency_receipt",

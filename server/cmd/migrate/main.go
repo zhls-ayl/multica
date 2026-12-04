@@ -140,6 +140,7 @@ var pgBigmOperatorClass = extensionOperatorClass{
 // they are still pending: a fresh self-hosted install, which is exactly where an
 // interrupted build would otherwise leave a permanently unusable index.
 var concurrentIndexCleanups = map[string]string{
+	"766_workspace_object_purge_pkey_index":                     "workspace_object_purge_pkey_idx",
 	"758_verification_code_lockout_email_idx":                   "uq_verification_code_lockout_email",
 	"753_agent_task_queue_doc_idx":                              "idx_agent_task_queue_doc",
 	"749_app_tool_call_quota_period_scope_idx":                  "uq_app_tool_call_quota_period_scope",
@@ -562,6 +563,10 @@ var upMigrationConditions = map[string]migrationCondition{
 	// else, rather than failing the run (and with it backend startup) on every
 	// database without the extension.
 	"446_issue_properties_bigm_index": whenOperatorClassAvailable(pgBigmOperatorClass),
+	// 763's first published text created this primary key inline. That ledger
+	// key is not re-run. Skip the concurrent build so the upgrade does not add
+	// a second unique index beside the key that is already there.
+	"766_workspace_object_purge_pkey_index": whenTableHasNoPrimaryKey("workspace_object_purge"),
 }
 
 // Migrations 454 and 455 restore the mutually exclusive comment search index
@@ -615,6 +620,26 @@ func conditionsForDirection(direction string) map[string]migrationCondition {
 func skipMigration(reason string) migrationCondition {
 	return func(context.Context, *pgxpool.Conn) (bool, string, error) {
 		return false, reason, nil
+	}
+}
+
+func whenTableHasNoPrimaryKey(table string) migrationCondition {
+	return func(ctx context.Context, conn *pgxpool.Conn) (bool, string, error) {
+		var exists bool
+		if err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_constraint
+				WHERE conrelid = to_regclass($1)
+				  AND contype = 'p'
+			)
+		`, table).Scan(&exists); err != nil {
+			return false, "", fmt.Errorf("inspect primary key on %s: %w", table, err)
+		}
+		if exists {
+			return false, table + " already has a primary key", nil
+		}
+		return true, "", nil
 	}
 }
 
