@@ -2,6 +2,7 @@ package sharecrm
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -11,22 +12,23 @@ import (
 
 // botMessageData is the Gateway v1.2+ message event payload (data field).
 type botMessageData struct {
-	MessageID       string          `json:"message_id"`
-	ChatID          string          `json:"chat_id"`
-	ChatType        string          `json:"chat_type"`
-	From            botSender       `json:"from"`
-	Text            string          `json:"text"`
-	Date            int64           `json:"date"`
-	Message         *botTextMessage `json:"message"`
-	Timestamp       int64           `json:"timestamp"`
-	Env             int             `json:"env"`
-	EA              string          `json:"ea"`
-	SessionID       string          `json:"session_id"`
-	ParentSessionID *string         `json:"parent_session_id"`
-	BotFullID       string          `json:"bot_full_id"`
-	MessageType     string          `json:"message_type"`
-	ReplyMessageID  *int64          `json:"reply_message_id"`
-	HistoryMessages []historyMsg    `json:"history_messages"`
+	MessageID       string            `json:"message_id"`
+	ChatID          string            `json:"chat_id"`
+	ChatType        string            `json:"chat_type"`
+	From            botSender         `json:"from"`
+	Text            string            `json:"text"`
+	Date            int64             `json:"date"`
+	Message         *botTextMessage   `json:"message"`
+	Timestamp       int64             `json:"timestamp"`
+	Env             int               `json:"env"`
+	EA              string            `json:"ea"`
+	SessionID       string            `json:"session_id"`
+	ParentSessionID *string           `json:"parent_session_id"`
+	BotFullID       string            `json:"bot_full_id"`
+	MessageType     string            `json:"message_type"`
+	ReplyMessageID  *int64            `json:"reply_message_id"`
+	Quoted          *botQuotedMessage `json:"quoted"`
+	HistoryMessages []historyMsg      `json:"history_messages"`
 }
 
 type botSender struct {
@@ -48,6 +50,20 @@ type botImageRef struct {
 	Size     int64  `json:"size"`
 }
 
+// botQuotedMessage is the optional Gateway v1.5+ data.quoted object (bot-api.md §6.3.1).
+type botQuotedMessage struct {
+	MessageID         string        `json:"message_id"`
+	SenderID          string        `json:"sender_id"`
+	FullSenderID      string        `json:"full_sender_id"`
+	TimestampMS       *int64        `json:"timestamp_ms"`
+	MessageType       string        `json:"message_type"`
+	Text              string        `json:"text"`
+	Images            []botImageRef `json:"images"`
+	ImagesTotal       int           `json:"images_total"`
+	ImagesUnavailable bool          `json:"images_unavailable"`
+	Missing           bool          `json:"missing"`
+}
+
 type historyMsg struct {
 	MessageID        string `json:"message_id"`
 	MessageType      string `json:"message_type"`
@@ -57,15 +73,24 @@ type historyMsg struct {
 	MessageTimestamp int64  `json:"message_timestamp"`
 }
 
+// sharecrmQuotedImage pairs a quoted image download descriptor with the
+// zero-based occurrence index of sharecrmQuotedImagePlaceholder in msg.Text.
+type sharecrmQuotedImage struct {
+	botImageRef
+	InlineIndex int `json:"inline_index"`
+}
+
 // sharecrmRawEvent carries platform-only fields in InboundMessage.Raw.
 type sharecrmRawEvent struct {
-	AppID          string        `json:"app_id"`
-	BotFullID      string        `json:"bot_full_id,omitempty"`
-	SessionID      string        `json:"session_id,omitempty"`
-	ReplyMessageID *int64        `json:"reply_message_id,omitempty"`
-	History        []historyMsg  `json:"history_messages,omitempty"`
-	EA             string        `json:"ea,omitempty"`
-	Images         []botImageRef `json:"images,omitempty"`
+	AppID          string                `json:"app_id"`
+	BotFullID      string                `json:"bot_full_id,omitempty"`
+	SessionID      string                `json:"session_id,omitempty"`
+	ReplyMessageID *int64                `json:"reply_message_id,omitempty"`
+	History        []historyMsg          `json:"history_messages,omitempty"`
+	EA             string                `json:"ea,omitempty"`
+	Images         []botImageRef         `json:"images,omitempty"`
+	ImageIndices   []int                 `json:"image_indices,omitempty"`
+	QuotedImages   []sharecrmQuotedImage `json:"quoted_images,omitempty"`
 }
 
 // inboundFromEvent normalizes a Gateway message into channel.InboundMessage.
@@ -93,12 +118,56 @@ func inboundFromEvent(data *botMessageData, appID, botFullID string) (channel.In
 		caption = strings.TrimSpace(data.Message.Content)
 	}
 	// Strip a leading @bot mention leftover in group text (OpenClaw parity)
-	// before placeholders, so /issue CommandText stays the user's words.
+	// before placeholders and quote enrichment, so CommandText stays the user's
+	// own words and quoted commands never trigger control or /issue handling.
 	if chatType == channel.ChatTypeGroup {
 		caption = stripLeadingMention(caption, firstNonEmpty(data.BotFullID, botFullID))
 	}
+
 	images := collectInboundImages(data)
-	text := joinNonEmpty("\n", caption, inboundImagePlaceholders(len(images)))
+	quoteBlock, quotedImages := renderShareCRMQuotedMessage(data.Quoted)
+
+	// Once Text is enriched with a quote block or image placeholders, the shared
+	// Router can no longer strip a leading /new or /clear by comparing Text with
+	// CommandText. Strip the directive from the visible instruction here while
+	// preserving CommandText as the source of truth (except media-only /clear
+	// without a quote, which preserves the existing placeholder CommandText).
+	visibleCaption := caption
+	commandText := caption
+	forceFresh := false
+	if quoteBlock != "" || len(images) > 0 {
+		if control, ok := engine.ParseControlCommand(caption); ok {
+			switch control.Kind {
+			case engine.ControlCommandFreshSession:
+				forceFresh = true
+				visibleCaption = control.Body
+				if control.Body == "" && quoteBlock == "" {
+					// Media-bearing /clear without a quote is a real turn.
+					// ForceFresh carries the already-consumed directive so
+					// Router does not take the bare pending-fresh path.
+					commandText = inboundImagePlaceholders(len(images))
+				}
+			case engine.ControlCommandNewChat:
+				visibleCaption = control.Body
+			}
+		}
+	}
+
+	currentBody := joinNonEmpty("\n", visibleCaption, inboundImagePlaceholders(len(images)))
+	text := joinNonEmpty("\n\n", quoteBlock, currentBody)
+
+	// Compute each own image's zero-based occurrence index against the final
+	// message text, so literal "[Image]" tokens inside quoted text or the
+	// sender's caption cannot shift attachment binding onto the wrong marker.
+	var imageIndices []int
+	if len(images) > 0 {
+		ownPrefix := joinNonEmpty("\n\n", quoteBlock, visibleCaption)
+		baseIndex := strings.Count(ownPrefix, sharecrmImagePlaceholder)
+		imageIndices = make([]int, len(images))
+		for i := range images {
+			imageIndices[i] = baseIndex + i
+		}
+	}
 
 	msgID := strings.TrimSpace(data.MessageID)
 	raw := sharecrmRawEvent{
@@ -109,20 +178,27 @@ func inboundFromEvent(data *botMessageData, appID, botFullID string) (channel.In
 		History:        data.HistoryMessages,
 		EA:             data.EA,
 		Images:         images,
+		ImageIndices:   imageIndices,
+		QuotedImages:   quotedImages,
 	}
 	rawJSON, _ := json.Marshal(raw)
 
 	msgType := channel.MsgTypeText
-	if caption == "" && len(images) > 0 {
+	if visibleCaption == "" && quoteBlock == "" && len(images) > 0 {
+		msgType = channel.MsgTypeImage
+	} else if visibleCaption == "" && len(images) == 0 && len(quotedImages) > 0 && data.Quoted != nil && strings.TrimSpace(data.Quoted.Text) == "" {
 		msgType = channel.MsgTypeImage
 	}
+
 	msg := channel.InboundMessage{
-		EventID:        msgID,
-		MessageID:      msgID,
-		AddressedToBot: true,
-		Type:           msgType,
-		Text:           text,
-		CommandText:    caption,
+		EventID:            msgID,
+		MessageID:          msgID,
+		AddressedToBot:     true,
+		Type:               msgType,
+		Text:               text,
+		CommandText:        commandText,
+		HasSelectedContext: quoteBlock != "",
+		ForceFresh:         forceFresh,
 		Source: channel.Source{
 			ChannelType: TypeShareCRM,
 			ChatID:      data.ChatID,
@@ -131,32 +207,115 @@ func inboundFromEvent(data *botMessageData, appID, botFullID string) (channel.In
 		},
 		Raw: rawJSON,
 	}
-	normalizeShareCRMFreshControlLayout(&msg, len(images))
+
 	if data.ReplyMessageID != nil && *data.ReplyMessageID > 0 {
 		msg.ReplyTo = &channel.ReplyCtx{MessageID: strconv.FormatInt(*data.ReplyMessageID, 10)}
+	} else if data.Quoted != nil && strings.TrimSpace(data.Quoted.MessageID) != "" {
+		msg.ReplyTo = &channel.ReplyCtx{MessageID: strings.TrimSpace(data.Quoted.MessageID)}
 	}
 	return msg, true
 }
 
-// normalizeShareCRMFreshControlLayout keeps image placeholders on a /clear
-// turn before the shared Router handles it. Router treats CommandText="/clear"
-// as a bare pending-fresh sentinel and otherwise overwrites Text with the
-// command body, which would drop adapter-generated [Image] markers.
-func normalizeShareCRMFreshControlLayout(msg *channel.InboundMessage, imageCount int) {
-	control, ok := engine.ParseControlCommand(msg.CommandText)
-	if !ok || control.Kind != engine.ControlCommandFreshSession {
-		return
+// renderShareCRMQuotedMessage renders Gateway v1.5 data.quoted as a standard
+// Markdown blockquote and returns any downloadable quoted images with their
+// occurrence indices inside the rendered block.
+func renderShareCRMQuotedMessage(quoted *botQuotedMessage) (string, []sharecrmQuotedImage) {
+	if !hasShareCRMQuotedContent(quoted) {
+		return "", nil
 	}
-	if control.Body == "" && imageCount == 0 {
-		return
+	if quoted.Missing {
+		return channel.FormatQuotedMessage("", sharecrmQuotedUnavailablePlaceholder), nil
 	}
-	msg.ForceFresh = true
-	msg.Text = joinNonEmpty("\n", control.Body, inboundImagePlaceholders(imageCount))
-	if control.Body == "" {
-		// Media-bearing `/clear` is a real turn. ForceFresh carries the
-		// already-consumed directive so Router does not take the bare path.
-		msg.CommandText = msg.Text
+
+	var body strings.Builder
+	writeLine := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if body.Len() > 0 {
+			body.WriteByte('\n')
+		}
+		body.WriteString(s)
 	}
+
+	writeLine(quoted.Text)
+
+	var media []sharecrmQuotedImage
+	switch {
+	case quoted.ImagesUnavailable:
+		// Gateway explicitly reports images could not be fetched (e.g. external
+		// interconnected chat or upstream error); never attempt downloads.
+		writeLine(unavailableQuotedImagesLabel(quoted.ImagesTotal))
+	case len(quoted.Images) > 0:
+		shown := min(len(quoted.Images), maxShareCRMQuotedImages)
+		for i := 0; i < shown; i++ {
+			img := quoted.Images[i]
+			idx := strings.Count(body.String(), sharecrmQuotedImagePlaceholder)
+			writeLine(sharecrmQuotedImagePlaceholder)
+			rawURL := strings.TrimSpace(img.URL)
+			if rawURL == "" {
+				// Leave the unavailable placeholder without queuing a download;
+				// subsequent images still count past this occurrence.
+				continue
+			}
+			name := strings.TrimSpace(img.Filename)
+			if name == "" {
+				name = "image"
+			}
+			media = append(media, sharecrmQuotedImage{
+				botImageRef: botImageRef{
+					URL:      rawURL,
+					Filename: name,
+					Width:    img.Width,
+					Height:   img.Height,
+					Size:     img.Size,
+				},
+				InlineIndex: idx,
+			})
+		}
+		if quoted.ImagesTotal > shown {
+			omitted := quoted.ImagesTotal - shown
+			if omitted == 1 {
+				writeLine("[1 more image omitted]")
+			} else {
+				writeLine(fmt.Sprintf("[%d more images omitted]", omitted))
+			}
+		}
+	case quoted.ImagesTotal > 0:
+		writeLine(unavailableQuotedImagesLabel(quoted.ImagesTotal))
+	}
+
+	renderedBody := strings.TrimSpace(body.String())
+	if renderedBody == "" {
+		renderedBody = sharecrmQuotedUnavailablePlaceholder
+	}
+	// Gateway quoted payloads carry only opaque sender IDs (sender_id /
+	// full_sender_id), not human display names. Omit the author heading just
+	// like DingTalk does when only a platform ID is available.
+	return channel.FormatQuotedMessage("", renderedBody), media
+}
+
+func hasShareCRMQuotedContent(q *botQuotedMessage) bool {
+	if q == nil {
+		return false
+	}
+	return strings.TrimSpace(q.MessageID) != "" ||
+		strings.TrimSpace(q.SenderID) != "" ||
+		strings.TrimSpace(q.FullSenderID) != "" ||
+		strings.TrimSpace(q.MessageType) != "" ||
+		strings.TrimSpace(q.Text) != "" ||
+		len(q.Images) > 0 ||
+		q.ImagesTotal > 0 ||
+		q.ImagesUnavailable ||
+		q.Missing
+}
+
+func unavailableQuotedImagesLabel(total int) string {
+	if total > 1 {
+		return fmt.Sprintf("[Images unavailable: %d]", total)
+	}
+	return sharecrmQuotedImagePlaceholder
 }
 
 // normalizeSenderID prefers the full E.{ea}.{id} form used as the binding key.
@@ -229,10 +388,25 @@ func collectInboundImages(data *botMessageData) []botImageRef {
 	return out
 }
 
-// sharecrmImagePlaceholder is the durable body marker the engine replaces
-// with a stored attachment link. Same token DingTalk uses, so mixed
-// caption+image messages keep a stable inline position even if one fetch fails.
-const sharecrmImagePlaceholder = "[Image]"
+const (
+	// sharecrmImagePlaceholder is the durable body marker the engine replaces
+	// with a stored attachment link. Same token DingTalk uses, so mixed
+	// caption+image messages keep a stable inline position even if one fetch fails.
+	sharecrmImagePlaceholder = "[Image]"
+
+	// sharecrmQuotedImagePlaceholder marks a quoted image inside the blockquote.
+	// Using a distinct marker with InlineIDOnly lets the engine rewrite it to
+	// "[Image: <attachment-uuid>]" on success without colliding with the
+	// sender's own "[Image]" markers or presenting quoted media as sender-attached.
+	sharecrmQuotedImagePlaceholder = "[Image: unavailable]"
+
+	// sharecrmQuotedUnavailablePlaceholder matches the cross-channel placeholder
+	// when a quoted message is missing or carries no readable content.
+	sharecrmQuotedUnavailablePlaceholder = "[quoted content unavailable]"
+
+	// maxShareCRMQuotedImages matches Gateway v1.5's 4-image cap for quoted messages.
+	maxShareCRMQuotedImages = 4
+)
 
 func inboundImagePlaceholders(n int) string {
 	if n <= 0 {

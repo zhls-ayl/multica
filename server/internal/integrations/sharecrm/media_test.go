@@ -255,3 +255,129 @@ func mediaFixture(urls ...string) (engine.ResolvedInstallation, pgtype.UUID, cha
 		Raw:       raw,
 	}
 }
+
+func TestHasMedia_FromQuotedImages(t *testing.T) {
+	raw, _ := json.Marshal(sharecrmRawEvent{
+		AppID: "app-1",
+		QuotedImages: []sharecrmQuotedImage{{
+			botImageRef: botImageRef{URL: "https://img.example/q.png", Filename: "q.png"},
+			InlineIndex: 0,
+		}},
+	})
+	r := &sharecrmMediaResolver{}
+	if !r.HasMedia(channel.InboundMessage{Raw: raw}) {
+		t.Fatal("HasMedia=false for quoted image")
+	}
+}
+
+func TestMediaResolver_DownloadsQuotedAndOwnImagesInOrder(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/quoted.png":
+			_, _ = w.Write(pngBytes)
+		case "/own.jpg":
+			_, _ = w.Write(jpegBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	store := newFakeStorage()
+	ledger := &fakeLedger{owned: true}
+	resolver := NewMediaResolver(store, ledger, nil).(*sharecrmMediaResolver)
+	resolver.http.Transport = server.Client().Transport
+
+	data := &botMessageData{
+		MessageID: "sc-msg-quoted",
+		ChatID:    "0:fs:session123:",
+		ChatType:  "direct",
+		From:      botSender{ID: "E.fs.7618"},
+		Message: &botTextMessage{
+			Type:    "mixed",
+			Content: "这是我的图",
+			Images:  []botImageRef{{URL: server.URL + "/own.jpg", Filename: "own.jpg"}},
+		},
+		Quoted: &botQuotedMessage{
+			MessageID:   "q-100",
+			MessageType: "MIX",
+			Text:        "原文有 [Image: unavailable] 和 [Image]",
+			ImagesTotal: 1,
+			Images:      []botImageRef{{URL: server.URL + "/quoted.png", Filename: "quoted.png"}},
+		},
+	}
+	msg, ok := inboundFromEvent(data, "app-1", "B.fs.bot_demo")
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	var ws, instID, messageID pgtype.UUID
+	ws.Bytes[0], instID.Bytes[0], messageID.Bytes[0] = 0xAB, 0xCD, 0xEF
+	ws.Valid, instID.Valid, messageID.Valid = true, true, true
+	inst := engine.ResolvedInstallation{ID: instID, WorkspaceID: ws}
+
+	got := resolver.ResolveMedia(context.Background(), inst, engine.ResolvedIdentity{}, pgtype.UUID{}, messageID, msg)
+	if len(got.MediaRefs) != 2 {
+		t.Fatalf("media refs = %+v, want 2", got.MediaRefs)
+	}
+	qRef, ownRef := got.MediaRefs[0], got.MediaRefs[1]
+	if qRef.MimeType != "image/png" || qRef.InlinePlaceholder != sharecrmQuotedImagePlaceholder || qRef.InlineIndex != 1 || !qRef.InlineIDOnly {
+		t.Fatalf("quoted ref = %+v", qRef)
+	}
+	if ownRef.MimeType != "image/jpeg" || ownRef.InlinePlaceholder != sharecrmImagePlaceholder || ownRef.InlineIndex != 1 || ownRef.InlineIDOnly {
+		t.Fatalf("own ref = %+v", ownRef)
+	}
+	if qRef.StorageKey == ownRef.StorageKey {
+		t.Fatalf("quoted and own image collided on storage key %q", qRef.StorageKey)
+	}
+}
+
+func TestMediaResolver_QuotedImageFailureDoesNotBlockOwnImage(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/own.jpg":
+			_, _ = w.Write(jpegBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	store := newFakeStorage()
+	ledger := &fakeLedger{owned: true}
+	resolver := NewMediaResolver(store, ledger, nil).(*sharecrmMediaResolver)
+	resolver.http.Transport = server.Client().Transport
+
+	data := &botMessageData{
+		MessageID: "sc-msg-partial",
+		ChatID:    "0:fs:session123:",
+		ChatType:  "direct",
+		From:      botSender{ID: "E.fs.7618"},
+		Message: &botTextMessage{
+			Type:    "mixed",
+			Content: "新图",
+			Images:  []botImageRef{{URL: server.URL + "/own.jpg", Filename: "own.jpg"}},
+		},
+		Quoted: &botQuotedMessage{
+			MessageID:   "q-101",
+			MessageType: "I",
+			ImagesTotal: 1,
+			Images:      []botImageRef{{URL: server.URL + "/missing.png", Filename: "missing.png"}},
+		},
+	}
+	msg, ok := inboundFromEvent(data, "app-1", "B.fs.bot_demo")
+	if !ok {
+		t.Fatal("expected ok")
+	}
+	var ws, instID, messageID pgtype.UUID
+	ws.Bytes[0], instID.Bytes[0], messageID.Bytes[0] = 0xAB, 0xCD, 0xEF
+	ws.Valid, instID.Valid, messageID.Valid = true, true, true
+	inst := engine.ResolvedInstallation{ID: instID, WorkspaceID: ws}
+
+	got := resolver.ResolveMedia(context.Background(), inst, engine.ResolvedIdentity{}, pgtype.UUID{}, messageID, msg)
+	if len(got.MediaRefs) != 1 {
+		t.Fatalf("media refs = %+v, want 1 own image", got.MediaRefs)
+	}
+	if got.MediaRefs[0].InlinePlaceholder != sharecrmImagePlaceholder || got.MediaRefs[0].InlineIndex != 0 || got.MediaRefs[0].InlineIDOnly {
+		t.Fatalf("own ref = %+v", got.MediaRefs[0])
+	}
+}

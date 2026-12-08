@@ -27,10 +27,11 @@ import (
 // adapter's memory budget below the shared Router media deadline: at most eight
 // 10 MiB downloads, fetched one at a time.
 const (
-	maxShareCRMImagesPerMessage = 8
-	maxShareCRMImageBytes       = 10 << 20
-	shareCRMImageFetchTimeout   = 15 * time.Second
-	maxShareCRMImageRedirects   = 3
+	maxShareCRMImagesPerMessage     = 8
+	maxShareCRMImageBytes           = 10 << 20
+	shareCRMImageFetchTimeout       = 15 * time.Second
+	shareCRMQuotedImageFetchTimeout = 10 * time.Second
+	maxShareCRMImageRedirects       = 3
 )
 
 var allowedShareCRMImageTypes = map[string]string{
@@ -69,24 +70,46 @@ func NewMediaResolver(storage mediaStorage, ledger engine.MediaIntentLedger, log
 
 func (r *sharecrmMediaResolver) HasMedia(msg channel.InboundMessage) bool {
 	raw, err := decodeShareCRMRaw(msg)
-	return err == nil && len(raw.Images) > 0
+	return err == nil && (len(raw.QuotedImages) > 0 || len(raw.Images) > 0)
 }
 
 func (r *sharecrmMediaResolver) ResolveMedia(ctx context.Context, inst engine.ResolvedInstallation, _ engine.ResolvedIdentity, _ pgtype.UUID, chatMessageID pgtype.UUID, msg channel.InboundMessage) channel.InboundMessage {
 	raw, err := decodeShareCRMRaw(msg)
-	if err != nil || len(raw.Images) == 0 {
+	if err != nil || (len(raw.QuotedImages) == 0 && len(raw.Images) == 0) {
 		return msg
 	}
 	if r.storage == nil || r.ledger == nil {
 		r.logWarn(msg, errors.New("media dependency missing"))
 		return msg
 	}
+	// Resolve quoted images first so MediaRefs order matches the rendered body
+	// (quote block above the sender's own message). Own and quoted caps are
+	// enforced independently so quoting images cannot starve the sender's own
+	// attachments.
+	if len(raw.QuotedImages) > maxShareCRMQuotedImages {
+		r.logWarn(msg, fmt.Errorf("%d quoted images exceed the limit of %d", len(raw.QuotedImages), maxShareCRMQuotedImages))
+	} else {
+		for i, qimg := range raw.QuotedImages {
+			key := sharecrmQuotedMediaObjectKey(inst, chatMessageID, msg.MessageID, i)
+			ref, err := r.ingestOne(ctx, inst, chatMessageID, key, i, qimg.botImageRef, sharecrmQuotedImagePlaceholder, qimg.InlineIndex, true, shareCRMQuotedImageFetchTimeout)
+			if err != nil {
+				r.logWarn(msg, err)
+				continue
+			}
+			msg.MediaRefs = append(msg.MediaRefs, ref)
+		}
+	}
 	if len(raw.Images) > maxShareCRMImagesPerMessage {
 		r.logWarn(msg, fmt.Errorf("%d images exceed the limit of %d", len(raw.Images), maxShareCRMImagesPerMessage))
 		return msg
 	}
 	for i, image := range raw.Images {
-		ref, err := r.ingestOne(ctx, inst, chatMessageID, msg.MessageID, i, image)
+		inlineIndex := i
+		if i < len(raw.ImageIndices) {
+			inlineIndex = raw.ImageIndices[i]
+		}
+		key := sharecrmMediaObjectKey(inst, chatMessageID, msg.MessageID, i)
+		ref, err := r.ingestOne(ctx, inst, chatMessageID, key, i, image, sharecrmImagePlaceholder, inlineIndex, false, shareCRMImageFetchTimeout)
 		if err != nil {
 			r.logWarn(msg, err)
 			continue
@@ -96,8 +119,7 @@ func (r *sharecrmMediaResolver) ResolveMedia(ctx context.Context, inst engine.Re
 	return msg
 }
 
-func (r *sharecrmMediaResolver) ingestOne(ctx context.Context, inst engine.ResolvedInstallation, chatMessageID pgtype.UUID, messageID string, index int, image botImageRef) (channel.MediaRef, error) {
-	key := sharecrmMediaObjectKey(inst, chatMessageID, messageID, index)
+func (r *sharecrmMediaResolver) ingestOne(ctx context.Context, inst engine.ResolvedInstallation, chatMessageID pgtype.UUID, key string, index int, image botImageRef, placeholder string, inlineIndex int, inlineIDOnly bool, timeout time.Duration) (channel.MediaRef, error) {
 	link := r.storage.ObjectURL(key)
 	owned, err := r.ledger.RecordPendingMediaObject(ctx, engine.RecordPendingMediaObjectParams{
 		StorageKey:     key,
@@ -112,7 +134,7 @@ func (r *sharecrmMediaResolver) ingestOne(ctx context.Context, inst engine.Resol
 	if !owned {
 		return channel.MediaRef{}, errors.New("media key owned by reconciler")
 	}
-	body, contentType, err := r.fetchBytes(ctx, image.URL)
+	body, contentType, err := r.fetchBytesWithTimeout(ctx, image.URL, timeout)
 	if err != nil {
 		return channel.MediaRef{}, err
 	}
@@ -131,13 +153,25 @@ func (r *sharecrmMediaResolver) ingestOne(ctx context.Context, inst engine.Resol
 		Filename:          filename,
 		MimeType:          contentType,
 		SizeBytes:         int64(len(body)),
-		InlinePlaceholder: sharecrmImagePlaceholder,
-		InlineIndex:       index,
+		InlinePlaceholder: placeholder,
+		InlineIndex:       inlineIndex,
+		InlineIDOnly:      inlineIDOnly,
 	}, nil
 }
 
 func sharecrmMediaObjectKey(inst engine.ResolvedInstallation, chatMessageID pgtype.UUID, messageID string, index int) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", util.UUIDToString(chatMessageID), messageID, index)))
+	return path.Join(
+		"workspaces",
+		util.UUIDToString(inst.WorkspaceID),
+		"sharecrm",
+		util.UUIDToString(inst.ID),
+		hex.EncodeToString(sum[:]),
+	)
+}
+
+func sharecrmQuotedMediaObjectKey(inst engine.ResolvedInstallation, chatMessageID pgtype.UUID, messageID string, index int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00quoted\x00%d", util.UUIDToString(chatMessageID), messageID, index)))
 	return path.Join(
 		"workspaces",
 		util.UUIDToString(inst.WorkspaceID),
@@ -280,6 +314,10 @@ func validateDownloadURL(parsed *url.URL) error {
 }
 
 func (r *sharecrmMediaResolver) fetchBytes(ctx context.Context, rawURL string) ([]byte, string, error) {
+	return r.fetchBytesWithTimeout(ctx, rawURL, shareCRMImageFetchTimeout)
+}
+
+func (r *sharecrmMediaResolver) fetchBytesWithTimeout(ctx context.Context, rawURL string, timeout time.Duration) ([]byte, string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, "", errors.New("invalid image download URL")
@@ -287,7 +325,10 @@ func (r *sharecrmMediaResolver) fetchBytes(ctx context.Context, rawURL string) (
 	if err := validateDownloadURL(parsed); err != nil {
 		return nil, "", err
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, shareCRMImageFetchTimeout)
+	if timeout <= 0 {
+		timeout = shareCRMImageFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
